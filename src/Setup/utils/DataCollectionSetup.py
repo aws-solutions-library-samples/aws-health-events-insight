@@ -50,10 +50,28 @@ def get_organization_details():
 def create_or_get_s3_bucket(account_id, region):
     #create bucket or upload file if bucket is supplied by user
     bucket_name = input(f"Enter S3 bucket name for Primary Region (Hit enter to use default: awseventhealth-{account_id}-{region}): ") or f"awseventhealth-{account_id}-{region}"
+    s3_client = boto3.client('s3', region_name=region)
+    not_owned_msg = (f"S3 bucket {bucket_name} exists but is not owned by account {account_id}. "
+                     "Templates and Lambda code will not be uploaded to it. Re-run setup and enter a different bucket name.")
+
+    # ExpectedBucketOwner makes S3 reject the call with 403 if the bucket belongs to another account,
+    # so a bucket squatted under the predictable default name is never treated as ours.
     try:
-        s3_client = boto3.client('s3', region_name=region)
-        s3_client.head_bucket(Bucket=bucket_name)
-        response = s3_client.get_bucket_encryption(Bucket=bucket_name)
+        s3_client.head_bucket(Bucket=bucket_name, ExpectedBucketOwner=account_id)
+        bucket_exists = True
+    except ClientError as e:
+        error_code = e.response['Error']['Code']
+        if error_code in ('404', 'NoSuchBucket'):
+            bucket_exists = False
+        elif error_code in ('403', 'AccessDenied'):
+            print(not_owned_msg)
+            exit(1)
+        else:
+            print(f"Unable to verify S3 bucket {bucket_name}: {e}")
+            exit(1)
+
+    if bucket_exists:
+        response = s3_client.get_bucket_encryption(Bucket=bucket_name, ExpectedBucketOwner=account_id)
         encryption = response['ServerSideEncryptionConfiguration']['Rules'][0]['ApplyServerSideEncryptionByDefault']['SSEAlgorithm']
         if encryption != "AES256":
             try:
@@ -64,22 +82,31 @@ def create_or_get_s3_bucket(account_id, region):
         else:
             bucketkmsarn = "na"
             print(f"Skip Creating: S3 bucket {bucket_name} already exists")
-    except ClientError as e:
-        if region == 'us-east-1':
-            s3_client.create_bucket(Bucket=bucket_name)
-            bucketkmsarn = "na"
-        else:
-            location = {'LocationConstraint': region}
-            s3_client.create_bucket(Bucket=bucket_name, CreateBucketConfiguration=location)
-            bucketkmsarn = "na"
-        s3_client.get_waiter("bucket_exists").wait(Bucket=bucket_name)
+    else:
+        try:
+            if region == 'us-east-1':
+                s3_client.create_bucket(Bucket=bucket_name)
+            else:
+                location = {'LocationConstraint': region}
+                s3_client.create_bucket(Bucket=bucket_name, CreateBucketConfiguration=location)
+        except ClientError as e:
+            error_code = e.response['Error']['Code']
+            if error_code == 'BucketAlreadyExists':
+                # Another account created the bucket after our check
+                print(not_owned_msg)
+                exit(1)
+            elif error_code != 'BucketAlreadyOwnedByYou':
+                print(f"Unable to create S3 bucket {bucket_name}: {e}")
+                exit(1)
+        bucketkmsarn = "na"
+        s3_client.get_waiter("bucket_exists").wait(Bucket=bucket_name, ExpectedBucketOwner=account_id)
         print(f"S3 bucket {bucket_name} has been created")
 
         # Add tags to the newly created bucket
         tagging = {
             'TagSet': [{'Key': tag_key, 'Value': tag_value},]}
         
-        s3_client.put_bucket_tagging(Bucket=bucket_name, Tagging=tagging)
+        s3_client.put_bucket_tagging(Bucket=bucket_name, Tagging=tagging, ExpectedBucketOwner=account_id)
         print(f"Tags added to bucket {bucket_name}")
         
     return bucket_name, bucketkmsarn
